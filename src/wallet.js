@@ -10,19 +10,19 @@ export class WalletError extends Error {
 
 function requireAmount(amount) {
   if (!Number.isSafeInteger(amount) || amount <= 0) {
-    throw new WalletError(400, 'INVALID_AMOUNT', 'Amount must be a positive whole number of paise.');
+    throw new WalletError(400, 'INVALID_AMOUNT', 'Enter a positive whole amount.');
   }
 }
 
 function requireAccountId(id) {
   if (!Number.isSafeInteger(id) || id <= 0) {
-    throw new WalletError(400, 'VALIDATION_ERROR', 'Account id must be a positive whole number.');
+    throw new WalletError(400, 'VALIDATION_ERROR', 'We could not process this request.');
   }
 }
 
 function requireIdempotencyKey(key) {
   if (typeof key !== 'string' || key.trim() === '') {
-    throw new WalletError(400, 'VALIDATION_ERROR', 'Idempotency-Key header is required.');
+    throw new WalletError(400, 'VALIDATION_ERROR', 'We could not process this request.');
   }
   return key;
 }
@@ -45,7 +45,7 @@ function beginIdempotentOperation(db, key, request) {
       throw new WalletError(
         409,
         'IDEMPOTENCY_KEY_MISMATCH',
-        'The idempotency key was already used with a different request.'
+        'We could not process this request because it conflicts with a previous transaction.'
       );
     }
 
@@ -68,7 +68,7 @@ function storeIdempotentResponse(db, key, requestHash, status, body) {
 
 function accountFromRow(row) {
   if (!row) {
-    throw new WalletError(404, 'ACCOUNT_NOT_FOUND', 'Account was not found.');
+    throw new WalletError(404, 'ACCOUNT_NOT_FOUND', 'We could not find that account.');
   }
 
   return { id: Number(row.id), balance: Number(row.balance) };
@@ -96,7 +96,7 @@ export function deposit(db, id, amount, idempotencyKey) {
       .run(amount, id);
 
     if (result.changes !== 1) {
-      throw new WalletError(404, 'ACCOUNT_NOT_FOUND', 'Account was not found.');
+      throw new WalletError(404, 'ACCOUNT_NOT_FOUND', 'We could not find that account.');
     }
 
     const body = getBalance(db, id);
@@ -122,7 +122,7 @@ export function transfer(db, fromId, toId, amount, idempotencyKey) {
   const key = requireIdempotencyKey(idempotencyKey);
 
   if (fromId === toId) {
-    throw new WalletError(400, 'SAME_ACCOUNT', 'Source and destination accounts must be different.');
+    throw new WalletError(400, 'SAME_ACCOUNT', 'You cannot transfer money to the same account.');
   }
 
   const operation = beginIdempotentOperation(db, key, { type: 'transfer', fromId, toId, amount });
@@ -139,9 +139,9 @@ export function transfer(db, fromId, toId, amount, idempotencyKey) {
     if (debit.changes !== 1) {
       const source = db.prepare('SELECT id FROM accounts WHERE id = ?').get(fromId);
       if (!source) {
-        throw new WalletError(404, 'ACCOUNT_NOT_FOUND', 'Account was not found.');
+        throw new WalletError(404, 'ACCOUNT_NOT_FOUND', 'We could not find that account.');
       }
-      throw new WalletError(409, 'INSUFFICIENT_FUNDS', 'The source account does not have enough balance.');
+      throw new WalletError(409, 'INSUFFICIENT_FUNDS', 'This account does not have enough money for this transfer.');
     }
 
     const credit = db
@@ -149,7 +149,7 @@ export function transfer(db, fromId, toId, amount, idempotencyKey) {
       .run(amount, toId);
 
     if (credit.changes !== 1) {
-      throw new WalletError(404, 'ACCOUNT_NOT_FOUND', 'Account was not found.');
+      throw new WalletError(404, 'ACCOUNT_NOT_FOUND', 'We could not find that account.');
     }
 
     const record = db
