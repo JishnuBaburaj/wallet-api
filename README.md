@@ -16,6 +16,9 @@ PORT=4000 DATABASE_PATH=wallet.sqlite npm start
 ```
 
 Interactive OpenAPI documentation is available at [http://localhost:3000/documentation](http://localhost:3000/documentation).
+The raw OpenAPI document is available at [http://localhost:3000/documentation/json](http://localhost:3000/documentation/json).
+
+On successful startup, the server logs the API URL, port, Swagger UI URL, and raw OpenAPI URL.
 
 ## Test
 
@@ -24,6 +27,62 @@ npm test
 ```
 
 Tests use Node's built-in test runner and Fastify `app.inject()` with an in-memory SQLite database.
+
+## CLI examples
+
+The examples below assume the server is running on `localhost:3000`. Create two accounts first and use the returned IDs in later commands.
+
+Create an account:
+
+```bash
+curl -i -X POST http://localhost:3000/accounts
+```
+
+Deposit `1500` paise into account `1`:
+
+```bash
+curl -i -X POST http://localhost:3000/accounts/1/deposits \
+  -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: deposit-account-1-1500' \
+  -d '{"amount":1500}'
+```
+
+The `Idempotency-Key` header is optional. Without it, the request runs normally. With it, repeating the same request replays the stored response instead of applying the deposit twice.
+
+Read an account balance:
+
+```bash
+curl -i http://localhost:3000/accounts/1
+```
+
+Transfer `400` paise from account `1` to account `2`:
+
+```bash
+curl -i -X POST http://localhost:3000/transfers \
+  -H 'Content-Type: application/json' \
+  -H 'Idempotency-Key: transfer-account-1-to-2-400' \
+  -d '{"fromId":1,"toId":2,"amount":400}'
+```
+
+Repeating that exact transfer command is safe: it returns the original transfer response and does not create another transfer. Reusing the same key with different request data returns `409 IDEMPOTENCY_KEY_MISMATCH`.
+
+Transfer without an idempotency key:
+
+```bash
+curl -i -X POST http://localhost:3000/transfers \
+  -H 'Content-Type: application/json' \
+  -d '{"fromId":1,"toId":2,"amount":100}'
+```
+
+Example invalid amount:
+
+```bash
+curl -i -X POST http://localhost:3000/accounts/1/deposits \
+  -H 'Content-Type: application/json' \
+  -d '{"amount":1.5}'
+```
+
+The API rejects zero, negative, decimal, string, missing, and unsafe integer amounts. Validation messages identify the invalid field and received value.
 
 ## API
 
@@ -118,10 +177,11 @@ Every error has this shape:
 ## Design decisions
 
 - Money is represented as whole paise using integer arithmetic; floating-point values are rejected.
+- Fastify input schemas validate required fields, positive safe-integer IDs, and positive safe-integer amounts without coercing strings into numbers.
 - Transfers use one SQLite transaction and a conditional debit (`balance >= amount`), so failed transfers leave both accounts unchanged.
 - The accounts table has `CHECK (balance >= 0)` as a database safety net.
 - Fastify's centralized error handlers provide one response structure for application errors, invalid JSON, validation errors, and unknown routes.
-- Swagger/OpenAPI documentation is served through Fastify plugins at `/documentation`.
+- Swagger/OpenAPI documentation is served through Fastify plugins at `/documentation` and `/documentation/json`.
 
 One thing I would change with more time is adding authentication and authorization so accounts cannot be accessed by arbitrary callers.
 
