@@ -8,7 +8,7 @@ let db;
 
 beforeEach(async () => {
   db = openDatabase(':memory:');
-  app = buildApp(db);
+  app = await buildApp(db);
   await app.ready();
 });
 
@@ -116,23 +116,23 @@ test('rejects invalid amounts, unknown accounts, and same-account transfers', as
   assert.equal(same.json().error.code, 'SAME_ACCOUNT');
 });
 
-test('requires idempotency keys for deposits and transfers', async () => {
+test('allows deposits and transfers without idempotency keys', async () => {
   const id = await createAccount();
   const deposit = await app.inject({
     method: 'POST',
     url: `/accounts/${id}/deposits`,
     payload: { amount: 1 }
   });
+  const toId = await createAccount();
   const transfer = await app.inject({
     method: 'POST',
     url: '/transfers',
-    payload: { fromId: id, toId: id + 1, amount: 1 }
+    payload: { fromId: id, toId, amount: 1 }
   });
 
-  assert.equal(deposit.statusCode, 400);
-  assert.equal(deposit.json().error.code, 'VALIDATION_ERROR');
-  assert.equal(transfer.statusCode, 400);
-  assert.equal(transfer.json().error.code, 'VALIDATION_ERROR');
+  assert.equal(deposit.statusCode, 200);
+  assert.equal(deposit.json().balance, 1);
+  assert.equal(transfer.statusCode, 201);
 });
 
 test('rejects zero, negative, string, and missing amounts', async () => {
@@ -150,6 +150,22 @@ test('rejects zero, negative, string, and missing amounts', async () => {
     assert.equal(response.statusCode, 400);
     assert.equal(response.json().error.code, 'INVALID_AMOUNT');
   }
+});
+
+test('validates transfer fields and reports the invalid field and value', async () => {
+  const response = await app.inject({
+    method: 'POST',
+    url: '/transfers',
+    payload: { fromId: 'one', toId: 2, amount: 1 }
+  });
+
+  assert.equal(response.statusCode, 400);
+  assert.deepEqual(response.json(), {
+    error: {
+      code: 'VALIDATION_ERROR',
+      message: 'Field "fromId" has invalid value "one". Provide a valid value.'
+    }
+  });
 });
 
 test('rejects deposits and transfers to unknown accounts', async () => {
@@ -283,6 +299,9 @@ test('uses the unified error shape for invalid JSON and unknown routes', async (
   assert.equal(typeof invalidJson.json().error.message, 'string');
   assert.equal(unknownRoute.statusCode, 404);
   assert.deepEqual(unknownRoute.json(), {
-    error: { code: 'NOT_FOUND', message: 'We could not find what you were looking for.' }
+    error: {
+      code: 'NOT_FOUND',
+      message: 'Route GET /does-not-exist was not found. Use a documented API route.'
+    }
   });
 });

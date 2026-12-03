@@ -8,21 +8,40 @@ export class WalletError extends Error {
   }
 }
 
+function formatValue(value) {
+  return value === undefined ? '<missing>' : JSON.stringify(value);
+}
+
 function requireAmount(amount) {
   if (!Number.isSafeInteger(amount) || amount <= 0) {
-    throw new WalletError(400, 'INVALID_AMOUNT', 'Enter a positive whole amount.');
+    throw new WalletError(
+      400,
+      'INVALID_AMOUNT',
+      `Field "amount" must be a positive whole number of paise; received ${formatValue(amount)}. Provide a valid amount.`
+    );
   }
 }
 
-function requireAccountId(id) {
+function requireAccountId(id, field) {
   if (!Number.isSafeInteger(id) || id <= 0) {
-    throw new WalletError(400, 'VALIDATION_ERROR', 'We could not process this request.');
+    throw new WalletError(
+      400,
+      'VALIDATION_ERROR',
+      `Field "${field}" must be a positive whole number; received ${formatValue(id)}. Provide a valid account ID.`
+    );
   }
 }
 
-function requireIdempotencyKey(key) {
+function getIdempotencyKey(key) {
+  if (key === undefined) {
+    return null;
+  }
   if (typeof key !== 'string' || key.trim() === '') {
-    throw new WalletError(400, 'VALIDATION_ERROR', 'We could not process this request.');
+    throw new WalletError(
+      400,
+      'VALIDATION_ERROR',
+      `Header "Idempotency-Key" must be a non-empty string; received ${formatValue(key)}. Omit it or provide a valid key.`
+    );
   }
   return key;
 }
@@ -33,8 +52,6 @@ function hashRequest(request) {
 
 function beginIdempotentOperation(db, key, request) {
   const requestHash = hashRequest(request);
-  db.exec('BEGIN');
-
   const existing = db
     .prepare('SELECT request_hash, response_status, response_body FROM idempotency_keys WHERE key = ?')
     .get(key);
@@ -45,7 +62,7 @@ function beginIdempotentOperation(db, key, request) {
       throw new WalletError(
         409,
         'IDEMPOTENCY_KEY_MISMATCH',
-        'We could not process this request because it conflicts with a previous transaction.'
+        `Header "Idempotency-Key" value ${formatValue(key)} was already used with different request data. Retry the original request or use a new key.`
       );
     }
 
@@ -66,9 +83,13 @@ function storeIdempotentResponse(db, key, requestHash, status, body) {
   ).run(key, requestHash, status, JSON.stringify(body));
 }
 
-function accountFromRow(row) {
+function accountFromRow(row, field, value) {
   if (!row) {
-    throw new WalletError(404, 'ACCOUNT_NOT_FOUND', 'We could not find that account.');
+    throw new WalletError(
+      404,
+      'ACCOUNT_NOT_FOUND',
+      `Account identified by field "${field}" with value ${formatValue(value)} was not found. Provide an existing account ID.`
+    );
   }
 
   return { id: Number(row.id), balance: Number(row.balance) };
@@ -80,14 +101,17 @@ export function createAccount(db) {
 }
 
 export function deposit(db, id, amount, idempotencyKey) {
-  requireAccountId(id);
+  requireAccountId(id, 'id');
   requireAmount(amount);
-  const key = requireIdempotencyKey(idempotencyKey);
-  const operation = beginIdempotentOperation(db, key, { type: 'deposit', id, amount });
+  const key = getIdempotencyKey(idempotencyKey);
+  db.exec('BEGIN');
+  const operation = key
+    ? beginIdempotentOperation(db, key, { type: 'deposit', id, amount })
+    : null;
 
-  if (operation.replay) {
+  if (operation?.replay) {
     db.exec('ROLLBACK');
-    return operation.body;
+    return { status: operation.status, body: operation.body };
   }
 
   try {
@@ -96,13 +120,19 @@ export function deposit(db, id, amount, idempotencyKey) {
       .run(amount, id);
 
     if (result.changes !== 1) {
-      throw new WalletError(404, 'ACCOUNT_NOT_FOUND', 'We could not find that account.');
+      throw new WalletError(
+        404,
+        'ACCOUNT_NOT_FOUND',
+        `Account identified by field "id" with value ${formatValue(id)} was not found. Provide an existing account ID.`
+      );
     }
 
     const body = getBalance(db, id);
-    storeIdempotentResponse(db, key, operation.requestHash, 200, body);
+    if (key) {
+      storeIdempotentResponse(db, key, operation.requestHash, 200, body);
+    }
     db.exec('COMMIT');
-    return body;
+    return { status: 200, body };
   } catch (error) {
     db.exec('ROLLBACK');
     throw error;
@@ -110,25 +140,32 @@ export function deposit(db, id, amount, idempotencyKey) {
 }
 
 export function getBalance(db, id) {
-  requireAccountId(id);
+  requireAccountId(id, 'id');
   const row = db.prepare('SELECT id, balance FROM accounts WHERE id = ?').get(id);
-  return accountFromRow(row);
+  return accountFromRow(row, 'id', id);
 }
 
 export function transfer(db, fromId, toId, amount, idempotencyKey) {
-  requireAccountId(fromId);
-  requireAccountId(toId);
+  requireAccountId(fromId, 'fromId');
+  requireAccountId(toId, 'toId');
   requireAmount(amount);
-  const key = requireIdempotencyKey(idempotencyKey);
+  const key = getIdempotencyKey(idempotencyKey);
 
   if (fromId === toId) {
-    throw new WalletError(400, 'SAME_ACCOUNT', 'You cannot transfer money to the same account.');
+    throw new WalletError(
+      400,
+      'SAME_ACCOUNT',
+      `Fields "fromId" and "toId" both have value ${formatValue(fromId)}. Provide two different account IDs.`
+    );
   }
 
-  const operation = beginIdempotentOperation(db, key, { type: 'transfer', fromId, toId, amount });
+  db.exec('BEGIN');
+  const operation = key
+    ? beginIdempotentOperation(db, key, { type: 'transfer', fromId, toId, amount })
+    : { requestHash: null, replay: false };
   if (operation.replay) {
     db.exec('ROLLBACK');
-    return operation.body;
+    return { status: operation.status, body: operation.body };
   }
 
   try {
@@ -139,9 +176,17 @@ export function transfer(db, fromId, toId, amount, idempotencyKey) {
     if (debit.changes !== 1) {
       const source = db.prepare('SELECT id FROM accounts WHERE id = ?').get(fromId);
       if (!source) {
-        throw new WalletError(404, 'ACCOUNT_NOT_FOUND', 'We could not find that account.');
+        throw new WalletError(
+          404,
+          'ACCOUNT_NOT_FOUND',
+          `Account identified by field "fromId" with value ${formatValue(fromId)} was not found. Provide an existing account ID.`
+        );
       }
-      throw new WalletError(409, 'INSUFFICIENT_FUNDS', 'This account does not have enough money for this transfer.');
+      throw new WalletError(
+        409,
+        'INSUFFICIENT_FUNDS',
+        `Field "amount" value ${formatValue(amount)} exceeds the available funds in account "fromId" value ${formatValue(fromId)}. Reduce the amount or deposit funds first.`
+      );
     }
 
     const credit = db
@@ -149,7 +194,11 @@ export function transfer(db, fromId, toId, amount, idempotencyKey) {
       .run(amount, toId);
 
     if (credit.changes !== 1) {
-      throw new WalletError(404, 'ACCOUNT_NOT_FOUND', 'We could not find that account.');
+      throw new WalletError(
+        404,
+        'ACCOUNT_NOT_FOUND',
+        `Account identified by field "toId" with value ${formatValue(toId)} was not found. Provide an existing account ID.`
+      );
     }
 
     const record = db
@@ -172,9 +221,11 @@ export function transfer(db, fromId, toId, amount, idempotencyKey) {
       createdAt: transferRow.created_at
     };
 
-    storeIdempotentResponse(db, key, operation.requestHash, 201, body);
+    if (key) {
+      storeIdempotentResponse(db, key, operation.requestHash, 201, body);
+    }
     db.exec('COMMIT');
-    return body;
+    return { status: 201, body };
   } catch (error) {
     db.exec('ROLLBACK');
     throw error;
